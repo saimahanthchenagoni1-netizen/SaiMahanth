@@ -1,0 +1,784 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Pixel Art Space Obstacle-Course Shooter</title>
+<style>
+/* --- BASE STYLES (Kept Classic) --- */
+html, body {
+  margin: 0; padding: 0; overflow: hidden;
+  background: #000;
+  color: #c0c0c0;
+  font-family: 'Consolas', monospace;
+}
+canvas {
+  display: block;
+  width: 100vw; height: 100vh;
+  background: #151520;
+  cursor: crosshair;
+}
+/* --- UI STYLES --- */
+#ui {
+  position: fixed; top: 10px; left: 10px;
+  background: rgba(0,0,0,0.8);
+  padding: 8px 15px; border-radius: 2px;
+  font-size: 16px;
+  color: #c0c0c0;
+  border: 1px solid #444;
+  box-shadow: 0 0 5px rgba(0,0,0,0.5);
+}
+.cooldown {
+  color: #f00;
+  font-weight: bold;
+}
+.ready {
+  color: #00ff00;
+}
+/* --- MESSAGE BOX --- */
+#msg {
+  position: fixed; top: 50%; left: 50%;
+  transform: translate(-50%, -50%);
+  color: #ffffff;
+  font-size: 32px;
+  text-align: center;
+  text-shadow: 0 0 10px rgba(255,255,255,0.5);
+  background: rgba(0,0,0,0.8);
+  padding: 20px 40px;
+  border: 2px solid #555;
+}
+</style>
+</head>
+<body>
+<div id="ui">
+  HP:<span id="hp">100</span> | Level:<span id="lv">1</span> | Score:<span id="sc">0</span>
+  | Z(S:<span id="cd_z" class="ready">READY</span>) X(R:<span id="cd_x" class="ready">READY</span>) C(K:<span id="cd_c" class="ready">READY</span>)
+</div>
+<div id="msg">
+  Click to Start<br>
+  WASD to move • Mouse to aim/shoot
+</div>
+<canvas id="game"></canvas>
+
+<script>
+// =======================
+// Pixel Art Space Shooter
+// Full single-file version (no external changes except music URL)
+// Extended to 9 levels, calm space background music
+// =======================
+
+// === SETUP ===
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+let W, H;
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// === AUDIO ===
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+let bgMusicSource = null;
+let bgMusicGain = null;
+
+function loadMusic(url) {
+  fetch(url)
+    .then(r => r.arrayBuffer())
+    .then(buf => audioCtx.decodeAudioData(buf))
+    .then(dec => {
+      try {
+        if (bgMusicSource) {
+          try { bgMusicSource.stop(); } catch(e) {}
+          bgMusicSource.disconnect();
+        }
+        bgMusicSource = audioCtx.createBufferSource();
+        bgMusicSource.buffer = dec;
+        bgMusicSource.loop = true;
+
+        // Gentle fade-in
+        bgMusicGain = audioCtx.createGain();
+        bgMusicGain.gain.setValueAtTime(0, audioCtx.currentTime);
+        bgMusicGain.gain.linearRampToValueAtTime(0.28, audioCtx.currentTime + 4.0);
+
+        bgMusicSource.connect(bgMusicGain);
+        bgMusicGain.connect(audioCtx.destination);
+        bgMusicSource.start(0);
+      } catch (e) {
+        console.warn("Audio playback error:", e);
+      }
+    })
+    .catch(e => console.warn("Music load error:", e));
+}
+
+function stopMusicFadeOut(duration = 1.2) {
+  try {
+    if (bgMusicGain) {
+      const now = audioCtx.currentTime;
+      bgMusicGain.gain.cancelScheduledValues(now);
+      bgMusicGain.gain.setValueAtTime(bgMusicGain.gain.value, now);
+      bgMusicGain.gain.linearRampToValueAtTime(0.0, now + duration);
+      if (bgMusicSource) {
+        setTimeout(() => {
+          try { bgMusicSource.stop(); } catch(e) {}
+          bgMusicSource.disconnect();
+          bgMusicSource = null;
+          bgMusicGain = null;
+        }, (duration + 0.1) * 1000);
+      }
+    }
+  } catch (e) {
+    console.warn("stopMusicFadeOut error:", e);
+  }
+}
+
+// Simple beep sounds used by game
+function playBeep(freq, dur, vol=0.1, type="square") {
+  try {
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type; o.frequency.value = freq;
+    o.connect(g); g.connect(audioCtx.destination);
+    g.gain.value = vol;
+    o.start();
+    o.stop(audioCtx.currentTime + dur);
+  } catch (e) {
+    // ignore if audio unavailable
+  }
+}
+function sndShoot(){ playBeep(800,0.05,0.05); }
+function sndExplode(){ playBeep(80,0.18,0.16,"sawtooth"); }
+function sndHit(){ playBeep(300,0.05,0.08); }
+function sndPower(){ playBeep(600,0.12,0.12,"square"); }
+function sndShockwave(){ playBeep(1200, 0.09, 0.18, "sine"); playBeep(420, 0.25, 0.12, "triangle"); }
+
+// === INPUT & STATE ===
+let keys = {}, mouse = {x:0, y:0, down:false};
+window.addEventListener("keydown", e => { keys[e.key.toLowerCase()] = true; });
+window.addEventListener("keyup", e => { keys[e.key.toLowerCase()] = false; });
+canvas.addEventListener("mousedown", () => { 
+  if(started) mouse.down = true; 
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+});
+canvas.addEventListener("mouseup", () => mouse.down = false);
+canvas.addEventListener("mousemove", e => { mouse.x = e.clientX; mouse.y = e.clientY; });
+canvas.addEventListener("click", () => {
+  if (!started) {
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    // Calm space ambient track (royalty-free sample)
+    loadMusic('https://cdn.pixabay.com/download/audio/2022/03/15/audio_4a68768baf.mp3?filename=space-ambient-110624.mp3');
+    startGame();
+  }
+});
+
+let started = false;
+let player, bullets = [], aliens = [], obstacles = [];
+let level = 1, score = 0;
+let powerUp = { 
+  shield: false, rapid: false, 
+  shieldCD: 0, rapidCD: 0, shockCD: 0, 
+  shockActive: 0 
+}; 
+const GLOBAL_CD = 30; 
+let levelTransition = 0; 
+
+const hpEl = document.getElementById("hp");
+const lvEl = document.getElementById("lv");
+const scEl = document.getElementById("sc");
+const msgEl = document.getElementById("msg");
+const cdZEl = document.getElementById("cd_z");
+const cdXEl = document.getElementById("cd_x");
+const cdCEl = document.getElementById("cd_c");
+
+function rand(min, max) { return Math.random() * (max - min) + min; }
+
+// === CLASSES ===
+class Player {
+  constructor(){
+    this.x = W/2; this.y = H/2;
+    this.r = 18; this.hp = 100;
+    this.cool = 0;
+    this.shieldTime = 0; this.rapidTime = 0;
+    this.dx = 0; this.dy = 0;
+  }
+  update(dt){
+    let sp = 250; 
+    if (keys['shift']) sp = 400; 
+
+    let nx = this.x, ny = this.y;
+    this.dx = 0; this.dy = 0;
+    if (keys['w']) this.dy -= sp * dt;
+    if (keys['s']) this.dy += sp * dt;
+    if (keys['a']) this.dx -= sp * dt;
+    if (keys['d']) this.dx += sp * dt;
+
+    nx += this.dx;
+    ny += this.dy;
+    
+    if (!collideObstacle(nx, this.y, this.r)) this.x = nx;
+    if (!collideObstacle(this.x, ny, this.r)) this.y = ny;
+    this.x = Math.max(this.r, Math.min(W - this.r, this.x));
+    this.y = Math.max(this.r, Math.min(H - this.r, this.y));
+
+    this.cool -= dt;
+    
+    powerUp.shieldCD = Math.max(0, powerUp.shieldCD - dt);
+    powerUp.rapidCD = Math.max(0, powerUp.rapidCD - dt);
+    powerUp.shockCD = Math.max(0, powerUp.shockCD - dt);
+    powerUp.shockActive = Math.max(0, powerUp.shockActive - dt);
+
+    if (keys['z'] && powerUp.shieldCD <= 0) {
+      powerUp.shield = true; this.shieldTime = 8; powerUp.shieldCD = GLOBAL_CD; sndPower();
+    }
+    if (keys['x'] && powerUp.rapidCD <= 0) {
+      powerUp.rapid = true; this.rapidTime = 6; powerUp.rapidCD = GLOBAL_CD; sndPower();
+    }
+    if (keys['c'] && powerUp.shockCD <= 0) {
+      shockwave(); sndShockwave(); powerUp.shockCD = GLOBAL_CD; powerUp.shockActive = 1;
+    }
+
+    if (powerUp.shield) { this.shieldTime -= dt; if (this.shieldTime <= 0) powerUp.shield = false; }
+    if (powerUp.rapid) { this.rapidTime -= dt; if (this.rapidTime <= 0) powerUp.rapid = false; }
+
+    if (mouse.down && this.cool <= 0) {
+      this.shoot();
+      this.cool = powerUp.rapid ? 0.05 : 0.2;
+    }
+  }
+  shoot(){
+    let angle = Math.atan2(mouse.y - this.y, mouse.x - this.x);
+    bullets.push(new Bullet(this.x, this.y, Math.cos(angle)*800, Math.sin(angle)*800)); 
+    sndShoot();
+  }
+  draw(){
+    ctx.save();
+    ctx.translate(this.x, this.y);
+    
+    let angle = Math.atan2(mouse.y - this.y, mouse.x - this.x);
+    ctx.rotate(angle + Math.PI / 2);
+
+    // --- THRUST VISUALIZATION (Simplified for Pixel Look) ---
+    const size = this.r * 1.5;
+    if (this.dx !== 0 || this.dy !== 0) {
+      const thrustColor = `rgba(255, 100, 0, ${rand(0.7, 1)})`;
+      ctx.fillStyle = thrustColor;
+      ctx.fillRect(-4, size * 1.2, 8, 4 + rand(0, 8)); // Central, blocky thruster
+    }
+
+    // --- PLAYER SPRITE: Pixel Art Style ---
+    
+    const bodyColor = powerUp.shield ? "rgba(0,255,0,1)" : "#AAAAAA"; // Light Gray body
+    const detailColor = powerUp.shield ? "#00AA00" : "#666666"; // Dark Gray details
+
+    ctx.shadowBlur = powerUp.shield ? 10 : 0;
+    ctx.shadowColor = powerUp.shield ? "#0f0" : "transparent";
+
+    // 1. Main Body Block (Center)
+    ctx.fillStyle = bodyColor;
+    ctx.fillRect(-8, -size * 0.8, 16, size * 1.6);
+    
+    // 2. Nose/Cockpit (Tapered)
+    ctx.beginPath();
+    ctx.moveTo(-8, -size * 0.8);
+    ctx.lineTo(8, -size * 0.8);
+    ctx.lineTo(0, -size * 1.5);
+    ctx.fill();
+
+    // 3. Wings (Blocky)
+    ctx.fillStyle = detailColor;
+    ctx.fillRect(-size * 1.2, size * 0.5, size * 0.8, 4); // Left wing
+    ctx.fillRect(size * 0.4, size * 0.5, size * 0.8, 4);  // Right wing
+    
+    // 4. Canopy/Detail
+    ctx.fillStyle = "#0000FF";
+    ctx.fillRect(-4, -size * 0.5, 8, 8);
+
+    // 5. Thruster Details (Red)
+    ctx.fillStyle = "#FF0000";
+    ctx.fillRect(-6, size * 0.8, 4, 4); 
+    ctx.fillRect(2, size * 0.8, 4, 4); 
+
+    ctx.shadowBlur = 0; 
+
+    // Aiming line
+    ctx.strokeStyle = "rgba(180,180,180,0.4)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, -size);
+    ctx.lineTo(0, -size * 2);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+}
+
+class Bullet {
+  constructor(x, y, vx, vy){
+    this.x = x; this.y = y;
+    this.vx = vx; this.vy = vy;
+    this.r = 3; // Slightly smaller bullet
+    this.life = 1; 
+  }
+  update(dt){
+    this.x += this.vx * dt;
+    this.y += this.vy * dt;
+    
+    if (collideObstacle(this.x, this.y, this.r)) {
+      this.life = 0; 
+      sndHit();
+    }
+    
+    if (this.x < 0 || this.x > W || this.y < 0 || this.y > H) {
+      this.life = 0; 
+    }
+  }
+  draw(){
+    // Apply shadow before drawing so it affects the rectangle
+    ctx.shadowBlur = 6;
+    ctx.shadowColor = "#ffff00";
+    ctx.fillStyle = "#FFC000"; // Orange-Yellow laser
+    ctx.fillRect(this.x - this.r, this.y - this.r, this.r * 2, this.r * 2); // Square laser bullet
+    ctx.shadowBlur = 0;
+    // Note: Using fillRect instead of arc for a pixel art feel
+  }
+}
+
+class Alien {
+  constructor(x, y, speed, hp, color, maxHp){
+    this.x = x; this.y = y;
+    this.r = 16; this.speed = speed; this.hp = hp;
+    this.maxHp = maxHp || hp;
+    this.color = color || '#FF8888';
+    this.avoidForceX = 0; this.avoidForceY = 0;
+  }
+  update(dt){
+    if (!player) return;
+    let dx = player.x - this.x, dy = player.y - this.y;
+    let d = Math.hypot(dx, dy);
+    
+    let targetVX = 0, targetVY = 0;
+    if (d > 0) { targetVX = dx / d * this.speed; targetVY = dy / d * this.speed; }
+
+    this.avoidForceX = 0;
+    this.avoidForceY = 0;
+    const avoidanceDistance = 60;
+
+    for (let o of obstacles) {
+      let closestX = Math.max(o.x, Math.min(this.x, o.x + o.w));
+      let closestY = Math.max(o.y, Math.min(this.y, o.y + o.h));
+      let dist = Math.hypot(this.x - closestX, this.y - closestY);
+
+      if (dist < avoidanceDistance) {
+        let angle = Math.atan2(this.y - closestY, this.x - closestX);
+        let force = (avoidanceDistance - dist) / avoidanceDistance;
+        this.avoidForceX += Math.cos(angle) * force * this.speed;
+        this.avoidForceY += Math.sin(angle) * force * this.speed;
+      }
+    }
+
+    let vx = targetVX * 0.8 + this.avoidForceX * 0.2; 
+    let vy = targetVY * 0.8 + this.avoidForceY * 0.2;
+    
+    let nx = this.x + vx * dt;
+    let ny = this.y + vy * dt;
+
+    if (!collideObstacle(nx, this.y, this.r)) this.x = nx;
+    if (!collideObstacle(this.x, ny, this.r)) this.y = ny;
+
+    this.x = Math.max(this.r, Math.min(W - this.r, this.x));
+    this.y = Math.max(this.r, Math.min(H - this.r, this.y));
+  }
+  draw(){
+    ctx.save();
+    ctx.translate(this.x, this.y);
+    
+    let angle = 0;
+    if (player) angle = Math.atan2(player.y - this.y, player.x - this.x);
+    ctx.rotate(angle + Math.PI / 2);
+
+    // --- ALIEN SPRITE: Blocky, threatening enemy ---
+    const size = 10; // Fixed small size for pixel feel
+    
+    // Main Body (Square)
+    ctx.fillStyle = this.color;
+    ctx.fillRect(-size, -size, size * 2, size * 2);
+    ctx.shadowBlur = 5;
+    ctx.shadowColor = this.color;
+    
+    // Wings/Appendages (Triangles pointing down/back)
+    ctx.fillStyle = "#FF0000";
+    ctx.beginPath();
+    ctx.moveTo(-size * 1.5, size);
+    ctx.lineTo(-size * 0.5, size);
+    ctx.lineTo(-size * 0.5, size * 2);
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(size * 1.5, size);
+    ctx.lineTo(size * 0.5, size);
+    ctx.lineTo(size * 0.5, size * 2);
+    ctx.fill();
+    
+    // Core/Eye
+    ctx.fillStyle = "#000000";
+    ctx.fillRect(-4, -4, 8, 8); 
+
+    ctx.shadowBlur = 0;
+    ctx.restore();
+    
+    // --- Health Bar ---
+    const barW = this.r * 2;
+    const barH = 4;
+    const hpRatio = Math.max(0, this.hp) / Math.max(1, this.maxHp);
+    
+    ctx.fillStyle = '#444'; 
+    ctx.fillRect(this.x - barW / 2, this.y + this.r + 5, barW, barH);
+    ctx.fillStyle = hpRatio > 0.5 ? '#0f0' : (hpRatio > 0.2 ? '#ff0' : '#f00');
+    ctx.fillRect(this.x - barW / 2, this.y + this.r + 5, barW * hpRatio, barH);
+  }
+}
+
+class Obstacle {
+  constructor(x, y, w, h){
+    this.x = x; this.y = y; this.w = w; this.h = h;
+  }
+  draw(){
+    // Drawing as a block with a pixel-style border/detail
+    ctx.fillStyle = "#333";
+    ctx.fillRect(this.x, this.y, this.w, this.h);
+    ctx.strokeStyle = "#555"; 
+    ctx.lineWidth = 4; // Thick border for blockiness
+    ctx.strokeRect(this.x, this.y, this.w, this.h);
+    
+    // Central detail grid
+    ctx.fillStyle = "#444";
+    const detailSize = 8;
+    for(let i = 0; i < this.w; i += detailSize) {
+      for(let j = 0; j < this.h; j += detailSize) {
+        if ((i/detailSize + j/detailSize) % 2 === 0) {
+          ctx.fillRect(this.x + i, this.y + j, detailSize, detailSize);
+        }
+      }
+    }
+  }
+}
+
+// === Ground Texture Drawing ===
+function drawGroundTexture() {
+  const gridSize = 50;
+  const smallGrid = 10;
+  
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)'; 
+  ctx.lineWidth = 1;
+  for (let x = 0; x < W; x += gridSize) {
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+  }
+  for (let y = 0; y < H; y += gridSize) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+    ctx.fillStyle = 'rgba(20, 20, 32, 0.5)';
+    ctx.fillRect(0, y, W, 2); 
+  }
+  
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.02)';
+  for (let x = 0; x < W; x += smallGrid) {
+    if (x % gridSize !== 0) {
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+    }
+  }
+}
+
+// === GAME LOGIC ===
+function collideObstacle(x, y, r) {
+  for (let o of obstacles) {
+    const closestX = Math.max(o.x, Math.min(x, o.x + o.w));
+    const closestY = Math.max(o.y, Math.min(y, o.y + o.h));
+    const distSq = (x - closestX) * (x - closestX) + (y - closestY) * (y - closestY);
+    if (distSq < r * r) { return true; }
+  }
+  return false;
+}
+
+function shockwave(){
+  for (let a of aliens) {
+    let dx = a.x - player.x, dy = a.y - player.y;
+    let d = Math.hypot(dx, dy);
+    if (d < 250 && d > 1) { 
+      a.x = player.x + dx/d * 250;
+      a.y = player.y + dy/d * 250;
+      a.hp -= 1;
+    }
+  }
+}
+
+function spawnAliens(n) {
+  aliens = [];
+  const initialHpBase = 1 + Math.floor(level / 2);
+  for (let i = 0; i < n; i++) {
+    let x, y;
+    let tries = 0;
+    do {
+      x = rand(0, W); y = rand(0, H);
+      tries++;
+      if (tries > 200) break;
+    } while (collideObstacle(x, y, 16) || Math.hypot(x - player.x, y - player.y) < 220);
+    const speed = 50 + level * 28 + rand(-10, 20);
+    const hp = Math.max(1, Math.round(initialHpBase + level * 0.5 + rand(0, level * 0.2)));
+    const hue = Math.floor(rand(0, 40));
+    aliens.push(new Alien(x, y, speed, hp, `hsl(${hue},80%,55%)`, hp)); 
+  }
+}
+
+function generateObstacles(){
+  obstacles = [];
+  let nObs = Math.max(3, 5 + Math.floor(level * 1.6));
+  for (let i = 0; i < nObs; i++){
+    let w = rand(60, 160), h = rand(60, 160);
+    let x, y;
+    let tries = 0;
+    do {
+      x = rand(0, W - w); y = rand(0, H - h);
+      tries++;
+      if (tries > 300) break;
+    } while (Math.hypot(x + w/2 - W/2, y + h/2 - H/2) < 60 || Math.hypot(x + w/2 - player.x, y + h/2 - player.y) < 150);
+    obstacles.push(new Obstacle(x, y, w, h));
+  }
+}
+
+function startGame(){
+  started = true;
+  level = 1; score = 0;
+  powerUp.shield = false; powerUp.rapid = false; 
+  powerUp.shieldCD = 0; powerUp.rapidCD = 0; powerUp.shockCD = 0;
+  powerUp.shockActive = 0; levelTransition = 0;
+  player = new Player();
+  bullets = [];
+  generateObstacles();
+  spawnAliens(5 + level * 2);
+  last = performance.now();
+  loop(last);
+  msgEl.style.display = "none";
+}
+
+let last = 0;
+function loop(t){
+  if (!started) return;
+  const dt = Math.min(0.05, (t - last) / 1000); // clamp dt to avoid big jumps
+  last = t;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+function update(dt){
+  if (!player) return;
+  player.update(dt);
+  bullets.forEach(b => b.update(dt));
+  aliens.forEach(a => a.update(dt));
+
+  levelTransition = Math.max(0, levelTransition - dt);
+
+  // bullet-alien collisions
+  for (let i = aliens.length - 1; i >= 0; i--) {
+    const a = aliens[i];
+    for (let j = bullets.length - 1; j >= 0; j--) {
+      const b = bullets[j];
+      if (b.life === 0) continue; 
+      if (Math.hypot(a.x - b.x, a.y - b.y) < a.r + b.r) {
+        a.hp--; b.life = 0; sndHit();
+        if (a.hp <= 0) { aliens.splice(i,1); sndExplode(); score += 10 + level * 2; }
+        break;
+      }
+    }
+  }
+
+  // alien-player collisions
+  for (let i = aliens.length - 1; i >= 0; i--) {
+    const a = aliens[i];
+    if (Math.hypot(a.x - player.x, a.y - player.y) < a.r + player.r) {
+      if (!powerUp.shield) {
+        player.hp -= 10; sndHit();
+        canvas.style.border = '2px solid red';
+        setTimeout(() => canvas.style.border = 'none', 100);
+      }
+      aliens.splice(i,1); 
+      if (player.hp <= 0) { gameOver(); return; }
+    }
+  }
+
+  bullets = bullets.filter(b => b.life > 0);
+
+  if (aliens.length === 0) { nextLevel(); }
+
+  hpEl.textContent = Math.floor(player.hp);
+  lvEl.textContent = level;
+  scEl.textContent = score;
+
+  // Cooldown UI
+  const updateCD = (element, cdTime) => {
+    if (cdTime > 0) {
+      element.textContent = Math.ceil(cdTime) + 's';
+      element.className = 'cooldown';
+    } else {
+      element.textContent = 'READY';
+      element.className = 'ready'; 
+    }
+  };
+  
+  updateCD(cdZEl, powerUp.shieldCD);
+  updateCD(cdXEl, powerUp.rapidCD);
+  updateCD(cdCEl, powerUp.shockCD);
+}
+
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  drawGroundTexture();
+
+  if (powerUp.shockActive > 0) {
+    const alpha = powerUp.shockActive;
+    ctx.strokeStyle = `rgba(180, 180, 180, ${alpha})`;
+    ctx.lineWidth = 5 * alpha;
+    ctx.beginPath();
+    ctx.arc(player.x, player.y, 250, 0, Math.PI*2);
+    ctx.stroke();
+  }
+
+  // starfield background subtle
+  drawStarField();
+
+  obstacles.forEach(o => o.draw());
+  player.draw();
+  bullets.forEach(b => b.draw());
+  aliens.forEach(a => a.draw());
+  
+  if (levelTransition > 0) {
+    ctx.fillStyle = `rgba(0, 0, 0, ${levelTransition})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+// Simple star field to give depth (non-intrusive)
+const starCount = 120;
+let stars = [];
+function initStars() {
+  stars = [];
+  for (let i = 0; i < starCount; i++) {
+    stars.push({
+      x: Math.random() * W,
+      y: Math.random() * H,
+      r: Math.random() * 1.6 + 0.2,
+      s: Math.random() * 0.6 + 0.1
+    });
+  }
+}
+initStars();
+window.addEventListener('resize', () => { initStars(); });
+
+function drawStarField() {
+  for (let s of stars) {
+    ctx.beginPath();
+    ctx.fillStyle = `rgba(200,200,255,${0.08 + s.s * 0.3})`;
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+// === LEVEL / GAME FLOW ===
+function nextLevel(){
+  level++;
+  if (level > 9) { winGame(); return; }  // now 9 levels total
+  // Heal some and bump difficulty
+  player.hp = Math.min(player.hp + 30, 100); 
+  generateObstacles();
+  // More aliens for higher difficulty
+  const spawnCount = Math.max(6, 6 + level * 3);
+  spawnAliens(spawnCount);
+  levelTransition = 1;
+  msgEl.style.display = "block";
+  msgEl.textContent = "Level " + level + " — Engage!";
+  setTimeout(() => { msgEl.style.display = "none"; }, 1200);
+
+  // Slightly intensify music after midgame
+  try {
+    if (bgMusicGain && level === 7) {
+      // increase gain a little for tension (clamped)
+      const now = audioCtx.currentTime;
+      bgMusicGain.gain.cancelScheduledValues(now);
+      bgMusicGain.gain.setValueAtTime(bgMusicGain.gain.value, now);
+      bgMusicGain.gain.linearRampToValueAtTime(Math.min(0.6, bgMusicGain.gain.value + 0.18), now + 2.0);
+    }
+  } catch (e) {}
+}
+
+function gameOver(){
+  started = false;
+  msgEl.style.display = "block";
+  msgEl.innerHTML = "💀 GAME OVER 💀<br>Score: " + score + "<br>Click to Retry";
+  stopMusicFadeOut(1.4);
+}
+
+function winGame(){
+  started = false;
+  msgEl.style.display = "block";
+  msgEl.innerHTML = "🏆 VICTORY 🏆<br>Final Score: " + score + "<br>Click to Play Again";
+  // small celebratory sound
+  sndExplode();
+  sndPower();
+  stopMusicFadeOut(2.0);
+}
+
+// === INITIAL SPAWN ON LOAD (keeps UI ready) ===
+function prewarm() {
+  player = new Player();
+  generateObstacles();
+  spawnAliens(5 + level * 2);
+  // hide aliens movement until start
+  aliens = [];
+}
+prewarm();
+
+// ==========================
+// Optional: keyboard shortcuts for debugging (level jump etc.)
+// ==========================
+window.addEventListener('keydown', (e) => {
+  if (!started) return;
+  if (e.key === '=') { // + to next level
+    nextLevel();
+  } else if (e.key === '-') { // - to previous
+    level = Math.max(1, level - 1);
+    msgEl.style.display = "block";
+    msgEl.textContent = "Level set to " + level;
+    setTimeout(() => msgEl.style.display = "none", 800);
+  }
+});
+
+// ==========================
+// Ensure there are no runtime errors when audio isn't available
+// ==========================
+window.addEventListener('blur', () => {
+  // soft pause audio gain to avoid loudness when switching tabs
+  try {
+    if (bgMusicGain) {
+      bgMusicGain.gain.setTargetAtTime(0.08, audioCtx.currentTime, 0.5);
+    }
+  } catch (e) {}
+});
+window.addEventListener('focus', () => {
+  try {
+    if (bgMusicGain) {
+      bgMusicGain.gain.setTargetAtTime(0.28, audioCtx.currentTime, 0.8);
+    }
+  } catch (e) {}
+});
+
+// ==========================
+// Extra touches for polish (no functional changes)
+// ==========================
+function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+// ==========================
+// End of file
+// ==========================
+</script>
+
+</body>
+</html>
